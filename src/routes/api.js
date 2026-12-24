@@ -7,7 +7,7 @@ const QRCode = require('qrcode');
 const { body, param, validationResult } = require('express-validator');
 const pool = require('../config/db');
 const { memberAuth, adminAuth } = require('../middleware/auth');
-const { otpHash, generateOtp, sendSms } = require('../services/otpSms');
+const { sendSms } = require('../services/sms');
 const audit = require('../utils/audit');
 
 const router = express.Router();
@@ -30,10 +30,6 @@ function setSession(res, name, token) {
     maxAge: 12 * 60 * 60 * 1000,
     path: '/'
   });
-}
-
-function maskMobile(mobile) {
-  return mobile ? `${mobile.slice(0, 2)}****${mobile.slice(-4)}` : '';
 }
 
 function deriveQrToken(qrNonce) {
@@ -74,226 +70,27 @@ async function notifyMember(memberId, title, message) {
   return { smsStatus };
 }
 
-// MEMBER OTP SEND
-router.post('/auth/send-otp',
+router.post('/auth/login',
   body('mobile').trim().matches(/^[6-9]\d{9}$/).withMessage('Enter a valid 10-digit mobile number'),
-  body('fullName').optional({ values: 'falsy' }).trim().isLength({ min: 2, max: 150 }),
-  body('votingLocationName').optional({ values: 'falsy' }).trim().isLength({ min: 2, max: 150 }),
   validate,
   async (req, res, next) => {
     try {
       const mobile = req.body.mobile;
-
       const [[foundMember]] = await pool.execute(
-        'SELECT id,full_name,is_eligible FROM members WHERE mobile=:mobile',
+        'SELECT id,is_eligible FROM members WHERE mobile=:mobile',
         { mobile }
       );
-
-      if (foundMember && !foundMember.is_eligible) {
+      if (!foundMember) {
+        return res.status(401).json({ error: 'No member account found for this mobile number.' });
+      }
+      if (!foundMember.is_eligible) {
         return res.status(403).json({ error: 'This account is not eligible.' });
       }
-
-      if (!foundMember && (!req.body.fullName?.trim() || !req.body.votingLocationName?.trim())) {
-        return res.status(409).json({
-          code: 'REGISTRATION_REQUIRED',
-          error: 'New mobile number: enter your name and voting location name to create an account.'
-        });
-      }
-
-      const [recent] = await pool.execute(
-        `SELECT id,request_window_start,resend_count,expires_at FROM otp_verifications
-         WHERE mobile=:mobile ORDER BY created_at DESC LIMIT 1`,
-        { mobile }
-      );
-
-      const now = new Date();
-      let resendCount = 0;
-      let windowStart = now;
-
-      if (recent[0]) {
-        const row = recent[0];
-        const started = new Date(row.request_window_start);
-        const windowMinutes = Number(process.env.OTP_MAX_REQUEST_WINDOW_MINUTES || 15);
-
-        if (now.getTime() - started.getTime() < windowMinutes * 60000) {
-          resendCount = Number(row.resend_count);
-          windowStart = started;
-
-          if (resendCount >= Number(process.env.OTP_MAX_REQUESTS || 5)) {
-            return res.status(429).json({ error: 'Too many OTP requests. Please try again later.' });
-          }
-        }
-      }
-
-      const otp = generateOtp();
-      const expiryMinutes = Number(process.env.OTP_EXPIRY_MINUTES || 5);
-      const expiresAt = new Date(now.getTime() + expiryMinutes * 60000);
-
-      await pool.execute(
-        `INSERT INTO otp_verifications
-         (id,member_id,mobile,registration_name,registration_voting_location_name,otp_hash,expires_at,attempt_count,resend_count,request_window_start)
-         VALUES (UUID(),:memberId,:mobile,:registrationName,:registrationVotingLocationName,:otpHash,:expiresAt,0,:resendCount,:windowStart)`,
-        {
-          memberId: foundMember?.id || null,
-          mobile,
-          registrationName: foundMember ? null : req.body.fullName.trim(),
-          registrationVotingLocationName: foundMember ? null : req.body.votingLocationName.trim(),
-          otpHash: otpHash(otp),
-          expiresAt,
-          resendCount: resendCount + 1,
-          windowStart
-        }
-      );
-
-      await audit(
-        foundMember ? 'MEMBER' : 'SYSTEM',
-        foundMember?.id || null,
-        'OTP_REQUESTED',
-        foundMember ? 'MEMBER' : 'OTP_VERIFICATION',
-        foundMember?.id || null,
-        null,
-        req.ip
-      );
-
-      // FIX: Send OTP through the configured SMS service
-      await sendSms(
-        mobile,
-        `Your Christmas Gift Portal OTP is ${otp}. Valid for ${expiryMinutes} minutes. Do not share it with anyone.`
-      );
-
-      const response = { message: 'OTP sent successfully.' };
-
-      if (process.env.NODE_ENV !== 'production') {
-        response.devOtp = otp;
-      }
-
-      res.json(response);
-    } catch (error) {
-      next(error);
-    }
-  });
-
-// MEMBER OTP VERIFY
-router.post('/auth/verify-otp',
-  body('mobile').trim().matches(/^[6-9]\d{9}$/),
-  body('otp').trim().matches(/^\d{6}$/),
-  validate,
-  async (req, res, next) => {
-    const connection = await pool.getConnection();
-
-    try {
-      const { mobile, otp } = req.body;
-
-      await connection.beginTransaction();
-
-      const [[record]] = await connection.execute(
-        `SELECT o.*,m.full_name,m.is_eligible FROM otp_verifications o
-         LEFT JOIN members m ON m.id=o.member_id
-         WHERE o.mobile=:mobile AND o.verified_at IS NULL
-         ORDER BY o.created_at DESC LIMIT 1 FOR UPDATE`,
-        { mobile }
-      );
-
-      if (!record) {
-        await connection.rollback();
-        return res.status(400).json({ error: 'No valid OTP request found.' });
-      }
-
-      if (record.member_id && !record.is_eligible) {
-        await connection.rollback();
-        return res.status(403).json({ error: 'Member is not eligible.' });
-      }
-
-      if (new Date(record.expires_at).getTime() < Date.now()) {
-        await connection.rollback();
-        return res.status(400).json({ error: 'OTP has expired.' });
-      }
-
-      if (record.attempt_count >= 5) {
-        await connection.rollback();
-        return res.status(429).json({ error: 'Too many OTP attempts.' });
-      }
-
-      if (record.otp_hash !== otpHash(otp)) {
-        await connection.execute(
-          'UPDATE otp_verifications SET attempt_count=attempt_count+1 WHERE id=:id',
-          { id: record.id }
-        );
-
-        await connection.commit();
-        return res.status(400).json({ error: 'Invalid OTP.' });
-      }
-
-      let memberId = record.member_id;
-
-      if (!memberId) {
-        const [[existingMember]] = await connection.execute(
-          'SELECT id,is_eligible FROM members WHERE mobile=:mobile FOR UPDATE',
-          { mobile }
-        );
-
-        if (existingMember) {
-          if (!existingMember.is_eligible) {
-            await connection.rollback();
-            return res.status(403).json({ error: 'Member is not eligible.' });
-          }
-
-          memberId = existingMember.id;
-        } else {
-          if (!record.registration_name || !record.registration_voting_location_name) {
-            await connection.rollback();
-            return res.status(400).json({ error: 'Registration details were missing. Request a new OTP.' });
-          }
-
-          const membershipId = `CGP-2026-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
-
-          await connection.execute(
-            `INSERT INTO members
-             (id,full_name,mobile,masked_mobile,membership_id,voting_location_name,is_eligible)
-             VALUES (UUID(),:fullName,:mobile,:maskedMobile,:membershipId,:votingLocationName,TRUE)`,
-            {
-              fullName: record.registration_name,
-              mobile,
-              maskedMobile: maskMobile(mobile),
-              membershipId,
-              votingLocationName: record.registration_voting_location_name
-            }
-          );
-
-          const [[createdMember]] = await connection.execute(
-            'SELECT id FROM members WHERE mobile=:mobile',
-            { mobile }
-          );
-
-          memberId = createdMember.id;
-        }
-      }
-
-      await connection.execute(
-        'UPDATE otp_verifications SET member_id=:memberId,verified_at=NOW() WHERE id=:id',
-        { memberId, id: record.id }
-      );
-
-      await connection.commit();
-
-      setSession(res, 'member_session', sign('member', memberId));
-
-      await audit(
-        'MEMBER',
-        memberId,
-        record.member_id ? 'OTP_VERIFIED' : 'MEMBER_REGISTERED',
-        'MEMBER',
-        memberId,
-        null,
-        req.ip
-      );
-
+      setSession(res, 'member_session', sign('member', foundMember.id));
+      await audit('MEMBER', foundMember.id, 'MEMBER_LOGIN', 'MEMBER', foundMember.id, null, req.ip);
       res.json({ message: 'Login successful.' });
     } catch (error) {
-      await connection.rollback();
       next(error);
-    } finally {
-      connection.release();
     }
   });
 

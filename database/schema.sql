@@ -1,6 +1,8 @@
 CREATE DATABASE IF NOT EXISTS christmas_gift_portal CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 USE christmas_gift_portal;
 
+DROP TABLE IF EXISTS otp_verifications;
+
 CREATE TABLE IF NOT EXISTS members (
   id CHAR(36) PRIMARY KEY,
   full_name VARCHAR(150) NOT NULL,
@@ -32,53 +34,6 @@ EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 
 ALTER TABLE members MODIFY COLUMN district VARCHAR(100) NULL;
-
-CREATE TABLE IF NOT EXISTS otp_verifications (
-  id CHAR(36) PRIMARY KEY,
-  member_id CHAR(36) NULL,
-  mobile VARCHAR(20) NOT NULL,
-  registration_name VARCHAR(150) NULL,
-  registration_voting_location_name VARCHAR(150) NULL,
-  otp_hash VARCHAR(255) NOT NULL,
-  expires_at DATETIME NOT NULL,
-  verified_at DATETIME NULL,
-  attempt_count INT UNSIGNED NOT NULL DEFAULT 0,
-  resend_count INT UNSIGNED NOT NULL DEFAULT 0,
-  request_window_start DATETIME NOT NULL,
-  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  INDEX idx_otp_mobile_expires (mobile, expires_at),
-  CONSTRAINT fk_otp_member FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE SET NULL
-) ENGINE=InnoDB;
-
-SET @add_registration_name = (
-  SELECT IF(
-    COUNT(*) = 0,
-    'ALTER TABLE otp_verifications ADD COLUMN registration_name VARCHAR(150) NULL AFTER mobile',
-    'SELECT 1'
-  )
-  FROM information_schema.columns
-  WHERE table_schema = DATABASE()
-    AND table_name = 'otp_verifications'
-    AND column_name = 'registration_name'
-);
-PREPARE stmt FROM @add_registration_name;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
-
-SET @add_registration_voting_location_name = (
-  SELECT IF(
-    COUNT(*) = 0,
-    'ALTER TABLE otp_verifications ADD COLUMN registration_voting_location_name VARCHAR(150) NULL AFTER registration_name',
-    'SELECT 1'
-  )
-  FROM information_schema.columns
-  WHERE table_schema = DATABASE()
-    AND table_name = 'otp_verifications'
-    AND column_name = 'registration_voting_location_name'
-);
-PREPARE stmt FROM @add_registration_voting_location_name;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
 
 CREATE TABLE IF NOT EXISTS gift_catalog (
   id CHAR(36) PRIMARY KEY,
@@ -253,17 +208,3 @@ CREATE TABLE IF NOT EXISTS gift_collections (
   CONSTRAINT fk_collection_qr FOREIGN KEY (qr_token_id) REFERENCES qr_tokens(id) ON DELETE RESTRICT,
   CONSTRAINT fk_collection_admin FOREIGN KEY (collected_by) REFERENCES admin_users(id) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
-
--- Local-development demo members only.
--- Remove or replace these records before production deployment.
-INSERT INTO members (id,full_name,mobile,masked_mobile,membership_id,district,is_eligible)
-VALUES
-(UUID(),'Demo Eligible Member','9876543210','98****3210','TVK-DEMO-001','Namakkal',TRUE),
-(UUID(),'Demo Ineligible Member','9876543211','98****3211','TVK-DEMO-002','Namakkal',FALSE),
-(UUID(),'Demo Member','9361813222','93****3222','TVK-DEMO-003','Namakkal',TRUE)
-ON DUPLICATE KEY UPDATE
-  full_name=VALUES(full_name),
-  masked_mobile=VALUES(masked_mobile),
-  membership_id=VALUES(membership_id),
-  district=VALUES(district),
-  is_eligible=VALUES(is_eligible);

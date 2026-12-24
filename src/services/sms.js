@@ -1,16 +1,3 @@
-const crypto = require('crypto');
-
-function otpHash(value) {
-  return crypto.createHash('sha256').update(String(value)).digest('hex');
-}
-
-function generateOtp() {
-  if (process.env.NODE_ENV !== 'production' && process.env.OTP_DEV_ALWAYS) {
-    return String(process.env.OTP_DEV_ALWAYS);
-  }
-  return String(crypto.randomInt(100000, 1000000));
-}
-
 async function sendSms(mobile, message) {
   if ((process.env.SMS_PROVIDER || 'development') === 'development') {
     console.log(`[development SMS] ${mobile}: ${message}`);
@@ -28,4 +15,4 @@ async function sendSms(mobile, message) {
   return { status: 'SENT', providerId: String((await response.json().catch(() => ({}))).id || '') };
 }
 
-module.exports = { otpHash, generateOtp, sendSms };
+module.exports = { sendSms };
