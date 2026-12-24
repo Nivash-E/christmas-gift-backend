@@ -32,6 +32,10 @@ function setSession(res, name, token) {
   });
 }
 
+function maskMobile(mobile) {
+  return `${mobile.slice(0, 2)}****${mobile.slice(-4)}`;
+}
+
 function deriveQrToken(qrNonce) {
   return crypto.createHmac('sha256', process.env.JWT_SECRET).update(qrNonce).digest('hex');
 }
@@ -72,22 +76,69 @@ async function notifyMember(memberId, title, message) {
 
 router.post('/auth/login',
   body('mobile').trim().matches(/^[6-9]\d{9}$/).withMessage('Enter a valid 10-digit mobile number'),
+  body('fullName').optional({ values: 'falsy' }).trim().isLength({ min: 2, max: 150 }),
+  body('votingLocationName').optional({ values: 'falsy' }).trim().isLength({ min: 2, max: 150 }),
   validate,
   async (req, res, next) => {
     try {
       const mobile = req.body.mobile;
-      const [[foundMember]] = await pool.execute(
+      const [[existingMember]] = await pool.execute(
         'SELECT id,is_eligible FROM members WHERE mobile=:mobile',
         { mobile }
       );
-      if (!foundMember) {
-        return res.status(401).json({ error: 'No member account found for this mobile number.' });
+      let member = existingMember;
+      let registered = false;
+
+      if (!member) {
+        const fullName = req.body.fullName?.trim();
+        const votingLocationName = req.body.votingLocationName?.trim();
+        if (!fullName || !votingLocationName) {
+          return res.status(409).json({
+            code: 'REGISTRATION_REQUIRED',
+            error: 'Enter your name and voting location to create an account.'
+          });
+        }
+
+        const id = crypto.randomUUID();
+        const membershipId = `CGP-2026-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+        try {
+          await pool.execute(
+            `INSERT INTO members
+             (id,full_name,mobile,masked_mobile,membership_id,voting_location_name,is_eligible)
+             VALUES (:id,:fullName,:mobile,:maskedMobile,:membershipId,:votingLocationName,TRUE)`,
+            {
+              id,
+              fullName,
+              mobile,
+              maskedMobile: maskMobile(mobile),
+              membershipId,
+              votingLocationName
+            }
+          );
+          member = { id, is_eligible: true };
+          registered = true;
+        } catch (error) {
+          if (error.code !== 'ER_DUP_ENTRY') throw error;
+          [[member]] = await pool.execute(
+            'SELECT id,is_eligible FROM members WHERE mobile=:mobile',
+            { mobile }
+          );
+          if (!member) throw error;
+        }
       }
-      if (!foundMember.is_eligible) {
+      if (!member.is_eligible) {
         return res.status(403).json({ error: 'This account is not eligible.' });
       }
-      setSession(res, 'member_session', sign('member', foundMember.id));
-      await audit('MEMBER', foundMember.id, 'MEMBER_LOGIN', 'MEMBER', foundMember.id, null, req.ip);
+      setSession(res, 'member_session', sign('member', member.id));
+      await audit(
+        'MEMBER',
+        member.id,
+        registered ? 'MEMBER_REGISTERED' : 'MEMBER_LOGIN',
+        'MEMBER',
+        member.id,
+        null,
+        req.ip
+      );
       res.json({ message: 'Login successful.' });
     } catch (error) {
       next(error);
