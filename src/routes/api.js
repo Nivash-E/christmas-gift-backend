@@ -489,37 +489,59 @@ router.get('/admin/dashboard', adminAuth, async (req, res, next) => {
   }
 });
 
+
 router.get('/admin/gift-requests', adminAuth, async (req, res, next) => {
   try {
-    const status = ['PENDING', 'APPROVED', 'REJECTED'].includes(req.query.status) ? req.query.status : null;
-    const page = Math.max(1, Number(req.query.page || 1));
-    const limit = Math.min(50, Math.max(1, Number(req.query.limit || 20)));
+    const status = ['PENDING', 'APPROVED', 'REJECTED'].includes(req.query.status)
+      ? req.query.status
+      : null;
+
+    const requestedPage = Number.parseInt(req.query.page, 10);
+    const requestedLimit = Number.parseInt(req.query.limit, 10);
+
+    const page =
+      Number.isSafeInteger(requestedPage) && requestedPage > 0
+        ? Math.min(requestedPage, 1000000)
+        : 1;
+
+    const limit =
+      Number.isSafeInteger(requestedLimit) && requestedLimit > 0
+        ? Math.min(requestedLimit, 50)
+        : 20;
+
     const offset = (page - 1) * limit;
 
-    let sql = `SELECT gr.id,gr.request_status,gr.gift_id,gr.submitted_at,m.full_name,m.membership_id,
-                      m.masked_mobile,m.voting_location_name
-               FROM gift_requests gr JOIN members m ON m.id=gr.member_id`;
+    let sql = `
+      SELECT
+        gr.id,
+        gr.request_status,
+        gr.gift_id,
+        gr.submitted_at,
+        m.full_name,
+        m.membership_id,
+        m.masked_mobile,
+        m.voting_location_name
+      FROM gift_requests gr
+      JOIN members m ON m.id = gr.member_id
+    `;
 
     const params = {};
 
     if (status) {
-      sql += ' WHERE gr.request_status=:status';
+      sql += ' WHERE gr.request_status = :status';
       params.status = status;
     }
 
-    sql += ' ORDER BY gr.submitted_at DESC LIMIT :limit OFFSET :offset';
-
-    params.limit = limit;
-    params.offset = offset;
+    sql += ` ORDER BY gr.submitted_at DESC LIMIT ${limit} OFFSET ${offset}`;
 
     const [requests] = await pool.execute(sql, params);
 
     for (const request of requests) {
       const [items] = await pool.execute(
-        `SELECT gc.id,gc.name
+        `SELECT gc.id, gc.name
          FROM gift_request_items gri
-         JOIN gift_catalog gc ON gc.id=gri.gift_catalog_id
-         WHERE gri.gift_request_id=:id`,
+         JOIN gift_catalog gc ON gc.id = gri.gift_catalog_id
+         WHERE gri.gift_request_id = :id`,
         { id: request.id }
       );
 
@@ -528,7 +550,7 @@ router.get('/admin/gift-requests', adminAuth, async (req, res, next) => {
 
     const [countRows] = await pool.execute(
       status
-        ? 'SELECT COUNT(*) AS count FROM gift_requests WHERE request_status=:status'
+        ? 'SELECT COUNT(*) AS count FROM gift_requests WHERE request_status = :status'
         : 'SELECT COUNT(*) AS count FROM gift_requests',
       status ? { status } : {}
     );
@@ -538,13 +560,14 @@ router.get('/admin/gift-requests', adminAuth, async (req, res, next) => {
       pagination: {
         page,
         limit,
-        total: countRows[0].count
+        total: Number(countRows[0].count)
       }
     });
   } catch (error) {
     next(error);
   }
 });
+
 
 router.patch('/admin/gift-requests/:id/approve', adminAuth,
   param('id').isUUID(),
